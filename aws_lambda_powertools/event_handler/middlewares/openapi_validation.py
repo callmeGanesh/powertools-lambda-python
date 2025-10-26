@@ -3,7 +3,8 @@ from __future__ import annotations
 import dataclasses
 import json
 import logging
-from typing import TYPE_CHECKING, Any, Callable, Mapping, MutableMapping, Sequence, cast
+import re
+from typing import TYPE_CHECKING, Any, Callable, Mapping, MutableMapping, Sequence, Union, cast
 from urllib.parse import parse_qs
 
 from pydantic import BaseModel
@@ -20,7 +21,7 @@ from aws_lambda_powertools.event_handler.openapi.compat import (
 from aws_lambda_powertools.event_handler.openapi.dependant import is_scalar_field
 from aws_lambda_powertools.event_handler.openapi.encoders import jsonable_encoder
 from aws_lambda_powertools.event_handler.openapi.exceptions import RequestValidationError, ResponseValidationError
-from aws_lambda_powertools.event_handler.openapi.params import Param
+from aws_lambda_powertools.event_handler.openapi.params import Param, UploadFile
 
 if TYPE_CHECKING:
     from pydantic.fields import FieldInfo
@@ -38,6 +39,7 @@ logger = logging.getLogger(__name__)
 CONTENT_DISPOSITION_NAME_PARAM = "name="
 APPLICATION_JSON_CONTENT_TYPE = "application/json"
 APPLICATION_FORM_CONTENT_TYPE = "application/x-www-form-urlencoded"
+MULTIPART_FORM_CONTENT_TYPE = "multipart/form-data"
 
 
 class OpenAPIRequestValidationMiddleware(BaseMiddlewareHandler):
@@ -128,8 +130,12 @@ class OpenAPIRequestValidationMiddleware(BaseMiddlewareHandler):
         elif content_type.startswith(APPLICATION_FORM_CONTENT_TYPE):
             return self._parse_form_data(app)
 
+        # Handle multipart form data
+        elif content_type.startswith(MULTIPART_FORM_CONTENT_TYPE):
+            return self._parse_multipart_data(app, content_type)
+
         else:
-            raise NotImplementedError("Only JSON body or Form() are supported")
+            raise NotImplementedError(f"Content type '{content_type}' is not supported")
 
     def _parse_json_data(self, app: EventHandlerInstance) -> dict[str, Any]:
         """Parse JSON data from the request body."""
@@ -170,6 +176,142 @@ class OpenAPIRequestValidationMiddleware(BaseMiddlewareHandler):
                     },
                 ],
             ) from e
+
+    def _parse_multipart_data(self, app: EventHandlerInstance, content_type: str) -> dict[str, Any]:
+        """Parse multipart/form-data."""
+        try:
+            decoded_bytes = self._decode_request_body(app)
+            boundary_bytes = self._extract_boundary_bytes(content_type)
+            return self._parse_multipart_sections(decoded_bytes, boundary_bytes)
+
+        except Exception as e:
+            raise RequestValidationError(
+                [
+                    {
+                        "type": "multipart_invalid",
+                        "loc": ("body",),
+                        "msg": "Invalid multipart form data",
+                        "input": {},
+                        "ctx": {"error": str(e)},
+                    },
+                ],
+            ) from e
+
+    def _decode_request_body(self, app: EventHandlerInstance) -> bytes:
+        """Decode the request body, handling base64 encoding if necessary."""
+        import base64
+
+        body = app.current_event.body or ""
+
+        if app.current_event.is_base64_encoded:
+            try:
+                return base64.b64decode(body)
+            except Exception:
+                # If decoding fails, use body as-is
+                return body.encode("utf-8") if isinstance(body, str) else body
+        else:
+            return body.encode("utf-8") if isinstance(body, str) else body
+
+    def _extract_boundary_bytes(self, content_type: str) -> bytes:
+        """Extract and return the boundary bytes from the content type header."""
+        boundary_match = re.search(r"boundary=([^;,\s]+)", content_type)
+
+        if not boundary_match:
+            # Handle WebKit browsers that may use different boundary formats
+            webkit_match = re.search(r"WebKitFormBoundary([a-zA-Z0-9]+)", content_type)
+            if webkit_match:
+                boundary = "WebKitFormBoundary" + webkit_match.group(1)
+            else:
+                raise ValueError("No boundary found in multipart content-type")
+        else:
+            boundary = boundary_match.group(1).strip('"')
+
+        return ("--" + boundary).encode("utf-8")
+
+    def _parse_multipart_sections(self, decoded_bytes: bytes, boundary_bytes: bytes) -> dict[str, Any]:
+        """Parse individual multipart sections from the decoded body."""
+        parsed_data: dict[str, Any] = {}
+
+        if not decoded_bytes:
+            return parsed_data
+
+        sections = decoded_bytes.split(boundary_bytes)
+
+        for section in sections[1:-1]:  # Skip first empty and last closing parts
+            if not section.strip():
+                continue
+
+            field_name, content = self._parse_multipart_section(section)
+            if field_name:
+                parsed_data[field_name] = content
+
+        return parsed_data
+
+    def _parse_multipart_section(self, section: bytes) -> tuple[str | None, bytes | str | UploadFile]:
+        """Parse a single multipart section to extract field name and content."""
+        headers_part, content = self._split_section_headers_and_content(section)
+
+        if headers_part is None:
+            return None, b""
+
+        # Extract field name from Content-Disposition header
+        name_match = re.search(r'name="([^"]+)"', headers_part)
+        if not name_match:
+            return None, b""
+
+        field_name = name_match.group(1)
+
+        # Check if it's a file field and process accordingly
+        if "filename=" in headers_part:
+            # It's a file - extract metadata and create UploadFile
+            filename_match = re.search(r'filename="([^"]*)"', headers_part)
+            filename = filename_match.group(1) if filename_match else None
+
+            # Extract Content-Type if present
+            content_type_match = re.search(r"Content-Type:\s*([^\r\n]+)", headers_part, re.IGNORECASE)
+            content_type = content_type_match.group(1).strip() if content_type_match else None
+
+            # Parse all headers from the section
+            headers = {}
+            for line_raw in headers_part.split("\n"):
+                line = line_raw.strip()
+                if ":" in line and not line.startswith("Content-Disposition"):
+                    key, value = line.split(":", 1)
+                    headers[key.strip()] = value.strip()
+
+            # Create UploadFile instance with metadata
+            upload_file = UploadFile(
+                file=content,
+                filename=filename,
+                content_type=content_type,
+                headers=headers,
+            )
+            return field_name, upload_file
+        else:
+            # It's a regular form field - decode as string
+            return field_name, self._decode_form_field_content(content)
+
+    def _split_section_headers_and_content(self, section: bytes) -> tuple[str | None, bytes]:
+        """Split a multipart section into headers and content parts."""
+        header_end = section.find(b"\r\n\r\n")
+        if header_end == -1:
+            header_end = section.find(b"\n\n")
+            if header_end == -1:
+                return None, b""
+            content = section[header_end + 2 :].strip()
+        else:
+            content = section[header_end + 4 :].strip()
+
+        headers_part = section[:header_end].decode("utf-8", errors="ignore")
+        return headers_part, content
+
+    def _decode_form_field_content(self, content: bytes) -> str | bytes:
+        """Decode form field content as string, falling back to bytes if decoding fails."""
+        try:
+            return content.decode("utf-8")
+        except UnicodeDecodeError:
+            # If can't decode as text, keep as bytes
+            return content
 
 
 class OpenAPIResponseValidationMiddleware(BaseMiddlewareHandler):
@@ -344,6 +486,47 @@ def _request_params_to_args(
     return values, errors
 
 
+def _get_field_location(field: ModelField, field_alias_omitted: bool) -> tuple[str, ...]:
+    """Get the location tuple for a field based on whether alias is omitted."""
+    if field_alias_omitted:
+        return ("body",)
+    return ("body", field.alias)
+
+
+def _get_field_value(received_body: dict[str, Any] | None, field: ModelField) -> Any | None:
+    """Extract field value from received body, returning None if not found or on error."""
+    if received_body is None:
+        return None
+
+    try:
+        return received_body.get(field.alias)
+    except AttributeError:
+        return None
+
+
+def _resolve_field_type(field_type: type) -> type:
+    """Resolve the actual field type, handling Union types by returning the first non-None type."""
+    from typing import get_args, get_origin
+
+    if get_origin(field_type) is Union:
+        union_args = get_args(field_type)
+        non_none_types = [arg for arg in union_args if arg is not type(None)]
+        if non_none_types:
+            return non_none_types[0]
+    return field_type
+
+
+def _convert_value_type(value: Any, field_type: type) -> Any:
+    """Convert value between UploadFile and bytes for type compatibility."""
+    if isinstance(value, UploadFile) and field_type is bytes:
+        # Convert UploadFile to bytes for backward compatibility
+        return value.file
+    elif isinstance(value, bytes) and field_type == UploadFile:
+        # Convert bytes to UploadFile if that's what's expected
+        return UploadFile(file=value)
+    return value
+
+
 def _request_body_to_args(
     required_params: list[ModelField],
     received_body: dict[str, Any] | None,
@@ -414,6 +597,21 @@ def _handle_missing_field_value(
 
 def _normalize_field_value(value: Any, field_info: FieldInfo) -> Any:
     """Normalize field value, converting lists to single values for non-sequence fields."""
+    # Convert UploadFile to bytes if the expected type is bytes
+    if isinstance(value, UploadFile):
+        # Check if the annotation is bytes
+        annotation = field_info.annotation
+        # Handle Annotated types by unwrapping
+        if hasattr(annotation, "__origin__"):
+            from typing import get_args
+
+            args = get_args(annotation)
+            if args:
+                annotation = args[0]
+
+        if annotation is bytes:
+            return value.file
+
     if field_annotation_is_sequence(field_info.annotation):
         return value
     elif isinstance(value, list) and value:
